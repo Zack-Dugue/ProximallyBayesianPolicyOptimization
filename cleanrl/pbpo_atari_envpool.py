@@ -449,6 +449,20 @@ if __name__ == "__main__":
         print(f"total_std_loss {total_std_loss}")
         average_std = actor_optimizer.compute_average_std()
         print(f"average_std {average_std}")
+
+        std_log_data = {
+            "std/avg_kl_mean_to_sample": total_std_loss,
+            "std/avg_kl_between_mean_and_sampled_parameters": total_std_loss,
+            "std/average_std": average_std.item() if torch.is_tensor(average_std) else float(average_std),
+        }
+        if hasattr(actor_optimizer, "get_last_std_stats"):
+            std_log_data.update(actor_optimizer.get_last_std_stats())
+
+        for key, value in std_log_data.items():
+            writer.add_scalar(key, value, global_step)
+
+        if args.track:
+            wandb.log(std_log_data, step=global_step)
         for epoch in range(args.update_epochs):
 
             np.random.shuffle(b_inds)

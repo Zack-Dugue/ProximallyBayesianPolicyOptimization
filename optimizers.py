@@ -273,6 +273,9 @@ class ProximallyBayesianOptimizer(torch.optim.Optimizer):
         self.std_init = std_init
         self.lmbda = lmbda
 
+        # Logging cache populated by std_step(). Values are Python floats so
+        # training scripts can safely send them to TensorBoard / WandB.
+        self.last_std_stats = {}
 
         self.mc_iters_taken = 0
         super().__init__(param_groups, dict())
@@ -348,36 +351,89 @@ class ProximallyBayesianOptimizer(torch.optim.Optimizer):
         assert groups_cnt > 0, "Called aggregate_grads, but all gradients were None. Make sure you called .backward()"
     @torch.no_grad()
     def std_step(self):
+        total_params = 0
+
+        e_grad_eps_sum = 0.0
+        e_grad_eps_abs_sum = 0.0
+        e_grad_eps_pos_sum = 0.0
+        a_abs_sum = 0.0
+
+        std_before_sum = 0.0
+        std_after_sum = 0.0
+        std_min = None
+        std_max = None
+
+        delta_sum = 0.0
+        delta_abs_sum = 0.0
+        ratio_sum = 0.0
+        precision_sum = 0.0
+
         for group in self.param_groups:
             for param in group["params"]:
                 state = self.state[param]
                 ## Add init accumulators
-                state["std_momentum_buffer"] = torch.lerp(state["std_momentum_buffer"], state["grad_mul_eps_sum"], 1-self.std_beta, out=state["std_momentum_buffer"])
+                state["std_momentum_buffer"] = torch.lerp(
+                    state["std_momentum_buffer"],
+                    state["grad_mul_eps_sum"],
+                    1 - self.std_beta,
+                    out=state["std_momentum_buffer"],
+                )
                 state["grad_mul_eps_sum"].zero_()
+
                 e_grad_eps = state["std_momentum_buffer"]
                 std_eta = self.std_eta
                 std = state["std_param"]
+                old_std = std.clone()
 
-                sqrt_term = torch.sqrt(e_grad_eps.mul(std_eta).mul(std).div(2).pow(2).add(self.std_exp_factor)).mul(std)
+                a = e_grad_eps.mul(std_eta).mul(std).div(2)
+                sqrt_term = torch.sqrt(a.pow(2).add(self.std_exp_factor)).mul(std)
                 std_val = sqrt_term.add(-e_grad_eps.mul(std_eta).mul(std.pow(2)).div(2))
                 std.copy_(torch.clamp(std_val, min=.0001 * self.std_init, max=4 * self.std_init))
-                with torch.no_grad():
-                    a = e_grad_eps * std_eta * std / 2
-                    std_val = torch.sqrt(a.pow(2) + self.std_exp_factor) * std
-                    std_val = std_val - e_grad_eps * std_eta * std.pow(2) / 2
 
-                    delta = std_val - std
-                    ratio = std_val / (std + 1e-12)
+                delta = std - old_std
+                ratio = std / (old_std + 1e-12)
+                precision = self.std_init**2 / (std.pow(2) + 1e-12)
 
-                    print(
-                        "e_grad_eps mean:", e_grad_eps.mean().item(),
-                        "e_grad_eps abs mean:", e_grad_eps.abs().mean().item(),
-                        "a abs mean:", a.abs().mean().item(),
-                        "std mean:", std.mean().item(),
-                        "delta abs mean:", delta.abs().mean().item(),
-                        "ratio mean:", ratio.mean().item(),
-                    )
+                n = param.numel()
+                total_params += n
+
+                e_grad_eps_sum += e_grad_eps.sum().item()
+                e_grad_eps_abs_sum += e_grad_eps.abs().sum().item()
+                e_grad_eps_pos_sum += (e_grad_eps > 0).float().sum().item()
+                a_abs_sum += a.abs().sum().item()
+
+                std_before_sum += old_std.sum().item()
+                std_after_sum += std.sum().item()
+                current_min = std.min().item()
+                current_max = std.max().item()
+                std_min = current_min if std_min is None else min(std_min, current_min)
+                std_max = current_max if std_max is None else max(std_max, current_max)
+
+                delta_sum += delta.sum().item()
+                delta_abs_sum += delta.abs().sum().item()
+                ratio_sum += ratio.sum().item()
+                precision_sum += precision.sum().item()
+
+        denom = max(total_params, 1)
+        self.last_std_stats = {
+            "std/e_grad_eps_mean": e_grad_eps_sum / denom,
+            "std/e_grad_eps_abs_mean": e_grad_eps_abs_sum / denom,
+            "std/e_grad_eps_positive_fraction": e_grad_eps_pos_sum / denom,
+            "std/a_abs_mean": a_abs_sum / denom,
+            "std/std_before_mean": std_before_sum / denom,
+            "std/std_after_mean": std_after_sum / denom,
+            "std/std_min": 0.0 if std_min is None else std_min,
+            "std/std_max": 0.0 if std_max is None else std_max,
+            "std/std_delta_mean": delta_sum / denom,
+            "std/std_delta_abs_mean": delta_abs_sum / denom,
+            "std/std_ratio_mean": ratio_sum / denom,
+            "std/precision_mean": precision_sum / denom,
+        }
+
         self.mc_iters_taken = 0
+
+    def get_last_std_stats(self):
+        return dict(self.last_std_stats)
     def compute_average_std(self):
         total = 0
         count = 0
